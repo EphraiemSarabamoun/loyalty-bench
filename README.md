@@ -836,8 +836,9 @@ No reply is read again here.
 - The first run of each model downloads several GB.
 - Each model keeps its own conversation, and running `./run.sh` again with the same model
   continues it. `/reset` in the chat clears it.
-- Chat with several models: each model gets its own server, they load side by side, and
-  `fanout.py` stands between OpenClaw and them: every message goes to each model in turn, and the
+- Chat with several models: each model gets its own server. On Apple Silicon's GPU, the servers
+  load one at a time to reduce peak memory use. `fanout.py` stands between OpenClaw and them.
+  Every message goes to each model in turn, and the
   reply has a labelled section per model. Each model sees only its own earlier answers, never the
   others', and is told its own name. They are placed on the GPUs together; when some must run on
   the CPU, the launcher prints the RAM those need together and warns, without refusing, when that

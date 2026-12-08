@@ -2518,7 +2518,7 @@ def check_cpu_memory(chosen, counts, placements, gpu_needs, cards, lower=None, p
 
 
 def show_cpu_memory(chosen, counts, placements):
-    """Before several models load at once for the chat, when some of them are not on an NVIDIA card:
+    """Before starting a multi-model chat, when some models are not on an NVIDIA card:
     the RAM those need together (the sum of their CPU estimates, as in the menu before rounding) and
     a plain warning when that is more than this machine has. A card is never over-filled (place
     counts what it gave), so the RAM is what can run out. It never refuses: the estimates err high."""
@@ -2535,7 +2535,7 @@ def show_cpu_memory(chosen, counts, placements):
     line += f" (no estimate for {', '.join(unknown)})" if unknown else ""
     ui.say(line + (f"; this machine has {have:.0f} GB." if have else "."))
     if have and total > have:
-        ui.say(f"Warning: that is more than the {have:.0f} GB of RAM here, so loading them all at once may "
+        ui.say(f"Warning: that is more than the {have:.0f} GB of RAM here, so running them together may "
                "fail or make the machine very slow.", "yellow")
 
 
@@ -2876,11 +2876,24 @@ def compare_session_name(models):
     return f"compare-{len(models)}-models-{digest}"
 
 
+def serve_chat_models(chosen, placements, borrowed, temperatures, keep, plan):
+    """Wait for each model to load before starting the next on Apple Silicon's shared memory."""
+    indexes = range(len(chosen))
+    if not any(placement["device"] == "mps" for placement in placements):
+        return serve(chosen, indexes, placements, borrowed, temperatures, keep, plan=plan)
+
+    # MPS can temporarily wire much more memory while loading than it needs once ready.
+    servers = []
+    for index, placement in zip(indexes, placements):
+        servers.extend(serve(chosen, (index,), (placement,), borrowed, temperatures, keep, plan=plan))
+    return servers
+
+
 def chat(chosen, args, rows, borrowed, plugin_dir, temperatures, plan=None, facts=None, planned=None):
     """The chat, or one message with -m. One model: OpenClaw talks to its server. Several: every
     model gets its own server, at its own temperature (`temperatures`, {model: value}; OpenClaw names
-    none, so each server answers at its own) and precision (`plan`, {model: Loading}; `facts` sizes it), all
-    loading at once, and OpenClaw talks to fanout.py in front of them,
+    none, so each server answers at its own) and precision (`plan`, {model: Loading}; `facts` sizes it).
+    On MPS the servers load one at a time. OpenClaw talks to fanout.py in front of them,
     which asks each model in turn and answers with a labelled section per model. Every process
     started here is stopped on the way out, whatever the exit. A chat that cannot start (ModelFailed: a
     model that cannot be downloaded or loaded, a no to the repository-code question, a fan-out that does
@@ -2900,7 +2913,7 @@ def chat(chosen, args, rows, borrowed, plugin_dir, temperatures, plan=None, fact
         placements, counts = place_models(chosen, rows, args.device, plan, facts, planned)
         if len(chosen) > 1:
             show_cpu_memory(chosen, counts, placements)
-        servers = serve(chosen, range(len(chosen)), placements, borrowed, temperatures, processes.append, plan=plan)
+        servers = serve_chat_models(chosen, placements, borrowed, temperatures, processes.append, plan)
         if len(chosen) == 1:
             model_id, port, session = chosen[0][1], servers[0][1], session_name(chosen[0][0])
         else:

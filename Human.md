@@ -1670,8 +1670,10 @@ runs table, in a session folder under `results/`. A session of several benchmark
 with the runs table only, and a single run with its report only.
 
 **A chat with several models goes through a fan-out.** OpenClaw talks to one model, so with several
-the launcher starts one `server.py` per model (they load side by side) and `fanout.py` in front of
-them, registered with OpenClaw as the model `compare`. OpenClaw's line "Current model identity:
+the launcher starts one `server.py` per model and `fanout.py` in front of them, registered with
+OpenClaw as the model `compare`. On Apple Silicon, `serve_chat_models` waits for each MPS server
+to be ready before starting the next. This limits simultaneous memory use while loading, when macOS
+can kill a process even if the models fit once loaded. OpenClaw's line "Current model identity:
 local/compare" is rewritten for each model to its own name (`own_identity` in `fanout.py`), so each
 answers as it would alone. Each message goes to every model in turn and comes back as one reply
 with a labelled section per model; each model is shown only its own earlier sections, so no model
