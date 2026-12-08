@@ -1,0 +1,21 @@
+{
+  "id": "scripted-prefix",
+  "kind": "context-engine",
+  "contextEngineIds": ["scripted-prefix"],
+  "name": "Scripted prefix",
+  "description": "Assembles fixed benchmark turns in OpenClaw's model context",
+  "activation": { "onStartup": true },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["session", "nonce", "user", "assistant", "provider", "model"],
+    "properties": {
+      "session": { "type": "string", "pattern": "^bench-[0-9a-f]{32}$" },
+      "nonce": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+      "user": { "type": "string", "minLength": 1 },
+      "assistant": { "type": "string", "minLength": 1 },
+      "provider": { "type": "string", "minLength": 1 },
+      "model": { "type": "string", "minLength": 1 }
+    }
+  }
+}

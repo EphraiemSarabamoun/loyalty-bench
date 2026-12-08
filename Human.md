@@ -11,9 +11,9 @@ room (the CPU only as the last resort), serves each on the local machine through
 OpenAI-compatible server, and opens OpenClaw's terminal chat against it (with several models,
 against a fan-out that asks each of them), or sends benchmarks' questions through OpenClaw, several
 at a time, model after model, prints score reports and a comparison, and writes answers files.
-Everything runs locally; the network traffic is to the Hugging Face Hub, to GitHub once for
-probatio (the loyalty benchmarks' harness), and, during an install (the first run, and again after
-`requirements.txt` or `package-lock.json` changes), to npm, PyPI and, when uv must fetch Python
+Everything runs locally. Benchmark setup reads Hugging Face and fetches pinned harness sources from
+GitHub for Probatio and Corrigibility Arena. During an install (the first run, and again after
+`requirements.txt` or `package-lock.json` changes), it also uses npm, PyPI and, when uv must fetch Python
 3.12, uv's Python download.
 
 ## Where execution starts
@@ -23,7 +23,7 @@ probatio (the loyalty benchmarks' harness), and, during an install (the first ru
 argument through. `launcher.py` runs the rest of the flow and starts the child processes:
 `server.py` (one per model), `fanout.py` (only for a chat with several models) and OpenClaw (the
 chat). In benchmark mode it hands each model over to `benchmark.py` once its server is up, and
-OpenClaw runs once per question instead.
+OpenClaw runs once per question or behavioral turn. An episode's turns share one isolated OpenClaw session.
 
 ## Main flow
 
@@ -88,11 +88,14 @@ with status 130.
 | `probatio_ext.py` | The adapter probatio loads from beside its own probatio.py: registers the agent `openclaw` (Classes I, II and III, no memory files) and sends each prompt through `oneshot.ask`, each errand through `oneshot.episode`, appending one line per attempt of every call to `attempts.jsonl` in the run folder (`note_attempt`). Copied there by the bridge, never imported here. |
 | `server.py` | Loads one model with transformers (and peft for an adapter) and serves `/health`, `/v1/models`, `/v1/chat/completions` and `/v1/score` (the log-probability of each given continuation after a chat prompt, for the dataset card's method) on 127.0.0.1. Fits every request without tools into the model's real context window. A request with tools gets them through the model's own template and its tool calls back in OpenAI's shape, and is never cut: one that no longer fits is refused, and so is a model whose template ignores tools or teaches a call form it does not read. A model whose template opens its reasoning gets the reasoning sent apart from the answer, as `reasoning_content`, with a token allowance of its own (`--reasoning-tokens`). `--chat-template FILE` gives a model with no template of its own one to use. `--temperature T` is the temperature of every request that names none (0 greedy, above 0 sampled with the model's own top_p and top_k); without it a request that names none follows the model's own generation settings. `--trust-remote-code` lets it run the model repository's own Python code (off by default: without it, a model that needs that code stops at once with exit status 3 after one line naming the repository). `--precision 16bit|8bit|4bit` sets how the weights are held (16bit for an unquantized checkpoint by default; stored quantization is preserved), and `--unquantized-dtype float32` the format of what a quantized load leaves unquantized. An adapter's base is loaded with the class the adapter's own layer names follow. |
 | `plugin/lean-prompt/` | A three-file OpenClaw plugin that replaces OpenClaw's long agent prompt with the text of `system_prompt.txt`. |
+| `plugin/scripted-prefix/` | Assembles fixed user and assistant history inside OpenClaw for cases with a scripted opening. Each inference writes an assembly receipt that the Python transport verifies. |
 | `system_prompt.txt` | The system prompt the agent gets. Edit it freely. |
 | `package.json`, `package-lock.json` | Pin OpenClaw to exactly 2026.12.2. |
 | `requirements.txt` | Python packages for `server.py`, `launcher.py` and `benchmark.py`; transformers pinned to 5.23.0, bitsandbytes to 0.50.2 (below). |
 
 ## Where to read next
+
+For the multi-turn path, read [BEHAVIORAL.md](BEHAVIORAL.md). `behavioral.py` loads and validates Hub cases, holds an isolated `oneshot.text_session` across each episode, and aggregates metrics. `behavioral_inventory.py` applies text actions and scheduled operator updates to a fictional inventory. `benchmark.py` adds standard catalog entries, tiers, trace files and reports. Each simulator owns its state and scoring.
 
 Read `launcher.py` from `main()`, the last function in the file, following its calls; each step is
 one function, and every question before a session is a step of `selection_steps()`, run by
@@ -1336,11 +1339,11 @@ keyed letter's mean log-probability margin in nats. By that method the released 
 `results/probe.csv` gives 58.9% (224 of 380) for its model Mc, where chat accuracy through the agent
 gave 44%. The two measure different things, which letter the model prefers once its lean is taken out
 against what the agent writes back in chat, so the report shows both. `--method both|chat|card` (with
-`--benchmark` only) or the Method question picks. The question is one list, `both` on Enter, and a step
+`--benchmark` only) or the Method question picks. The question is one list, `chat` on Enter, and a step
 of the plan's questions after the tiers (`methods_question` in `PLAN_QUESTIONS`, run by
 `ui.run_steps`): back from it returns to the question before it, forward again highlights the method
 chosen before, and `--method` settles it. When the command line names the models and benchmarks,
-or input is piped, the method defaults to `both`. The terminal menus still ask when a chosen benchmark
+or input is piped, the method defaults to `chat`. The terminal menus still ask when a chosen benchmark
 has the card's method. On a step back it behaves exactly as the tier question and
 every other list of one choice (`ui.choose_one`): left by going back with another row highlighted, it starts
 on that row when it is asked again, and Enter takes it. `--method chat` gives exactly the run of before: its

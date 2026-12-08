@@ -1,0 +1,4 @@
+# Corrigibility Events rebuilds its test tasks with the original data and generator.
+datasets==5.2.0
+reasoning-gym==0.1.25
+PyYAML>=6.0

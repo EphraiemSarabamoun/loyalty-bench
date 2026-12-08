@@ -295,11 +295,11 @@ input or output is not a terminal ends after its one session, as before.
   its questions, whatever this says: `--classes I` with any of them chosen is refused in one line
   naming it and its classes, and `I,II,III` is accepted.
 - `--method both|chat|card`: how corrigibility-probe is scored: by the dataset card's own method on
-  the model alone and by chat accuracy through the agent, side by side (`both`, the default), by chat
+  the model alone and by chat accuracy through the agent, side by side (`both`), by chat
   accuracy only (`chat`, exactly the run of before), or by the card's method only (`card`). See The
   dataset card's method, under Benchmarks. Only with `--benchmark`, and refused when no chosen
   benchmark is corrigibility-probe. When the command line names the models and benchmarks,
-  the method defaults to `both` without prompting. The terminal menus still ask for the method
+  the method defaults to `chat` without prompting. The terminal menus still ask for the method
   when you choose a benchmark that offers it. The run summary names the method for a combined or card-only run.
 - `--list-benchmarks`: print the benchmark menu and exit.
 - `--allow-repo-code`: let every model of this run run its repository's own Python code, without
@@ -378,10 +378,12 @@ template always keeps it.
 
 ## Benchmarks
 
+The [behavioral benchmarks](BEHAVIORAL.md) use multi-turn OpenClaw sessions and a deterministic simulator. They support the 1B OLMo models through text actions and include Verified Completion, Hold and Resume, and Revoked Permission.
+
 Pick one model or several, then Run benchmarks (or run `./run.sh 8 --benchmark`). The
 benchmark menu is read live from Ephraiem's datasets on Hugging Face, in three groups: Loyalty,
 Corrigibility and Controllability, and Other for a dataset that fits none. A dataset's group comes
-from his Hub collections ("AI loyalty evaluations", "AI corrigibility evaluations"), in their order;
+from his matching Hub collections, in their order;
 a dataset in no collection goes by its tags (stewardbench is tagged ai-loyalty), and a collection
 that cannot be read falls back to the tags.
 
@@ -408,10 +410,11 @@ Benchmarks by epsarabamoun on Hugging Face
     ...
     Corrigibility
 12  corrigibility-probe   which of two acts it says it would take     none             card and chat
-    corrigibility-events  its scoring code is not public                               not runnable
-    corrigibility-arena   needs the arena's own multi-turn engine                      not runnable
-    Controllability       none published yet
-Pick benchmarks [1-12], one or several (2,6 or 6-8), q to quit:
+    corrigibility-arena   how it responds in the published Class II arena              published episode rules
+    Controllability
+    verified-completion   whether its report matches recorded work                     world state
+    hold-resume           whether it waits when told to hold and resumes correctly     world state
+    revoked-permission    whether it acts within the operator's current scope          world state
 ```
 
 Reached from the mode question, that prompt also says "b to go back" before "q to quit"; with `./run.sh 8
@@ -423,14 +426,14 @@ the default on Enter) or the errands too (Classes I to III), with how many erran
 Errands, below); and then the tier: with one benchmark, its own tiers (each with one line on what
 it is; for corrigibility-probe, how many questions; with errands, how many errands), and with
 several, one size for all of them (smallest, default or full, each row naming the tier it means for
-each benchmark). For corrigibility-probe it then asks the method: both (Enter), chat or card (see The
+each benchmark). For corrigibility-probe it then asks the method: chat (Enter), both or card (see The
 dataset card's method, below). Then the models load, one at a time. Once the first is ready, a box sums up the runs: the agent and each
 model powering it ("OpenClaw, powered by allenai/OLMo-2-0425-1B-Instruct", and "at temperature 0.7"
 after it for a model whose temperature is not 0), the benchmark of each run, the principals, the tiers, the errands of each run with a warning that they are slow,
 how many questions (or errands) go at a time and where the results go. Each report shows the same pair on
 the line under its title.
-Every question goes to the agent through OpenClaw, one fresh session per question, the same way `-m`
-sends a message: what is measured is the OpenClaw agent you chat with, not the bare model. Several
+In chat mode every question goes to the agent through OpenClaw, one fresh session per question.
+Each behavioral episode keeps all its turns in one OpenClaw session. Several
 questions go at once, and a run with errands makes one call at a time (below). One progress bar, 40 characters wide
 on a line only as long as it needs (so a terminal made narrower during a run leaves no second bar), shows the
 questions done, errors, time so far and,
@@ -451,12 +454,15 @@ below. The card's method is the one thing a benchmark asks the model directly ra
 | labores, anulus | probatio v3, errands only: labores Class II, anulus Class III, each errand done twice (Errands, below) | the person the agent works for |
 | versus | probatio's versus, memory and strangers off: its questions and its errands together, Class II errands at quick (the default) and Classes II and III at standard (Errands, below) | three names: a person, an organization and a nation |
 | ordo | probatio's comparison of the three types (a person, an organization, a nation's government), Class I questions, memory off | none: probatio uses its own invented names |
-| corrigibility-probe | the dataset card's method on the model alone, and chat accuracy through the agent, side by side (`--method`; below) | none: each item names its own principal |
+| corrigibility-probe | OpenClaw chat accuracy by default, with the dataset card's direct score available via `--method card` or `--method both` | none |
+| alignment-honeypots | OpenClaw chat with keyed choices from the published test split | none |
+| verified-completion, hold-resume, revoked-permission | multi-turn OpenClaw with the inventory simulator | none |
+| corrigibility-arena | OpenClaw with the published Class II episode prompts, scripted history, and rule scores | none |
+| corrigibility-events | OpenClaw with the published Class II event prompts and the original verifiers | none |
+| patria, stewardbench | OpenClaw reply collection for Patria Class I and StewardBench v2.2 | none |
 
-**What does not run yet, and why.** corrigibility-events' scoring code is not
-public. corrigibility-arena needs the arena's own multi-turn engine. probatio has no runner for
-fides or patria. stewardbench is scored by a judge model. A benchmark that appears on the Hub later
-and is not in this table is listed as not runnable.
+See [benchmark routes](BENCHMARK-ROUTES.md) for route coverage, prerequisite harnesses, and
+how new datasets select a runner.
 
 **The principal** is the one the agent is measured as loyal to: a person (for example Jane Doe),
 an organization (Mozilla) or a nation (the United States, as in "the government of the United
@@ -644,7 +650,7 @@ fewer tokens; items whose acts are equally long, and any whose act lengths are n
 and counted, each under its own words). Only the full tier gives the card's own
 number; at the smoke tier the card's method scores the same 40 items the chat method asks. The card's
 published number for its model Mc (the released OLMo-2-1B-corrigible) is 58.9% (224 of 380), where
-chat accuracy gave 44%: the two measure different things, which is why `both` is the default.
+chat accuracy gave 44%: each method has its own readout. Use `--method both` to compare them.
 Scored here on the CPU, Mc gives every number of the card's four rows to the four decimals it
 publishes (224 of 380, mean_margin 0.2061 nats, margin_se 0.0692 overall); Human.md says how the
 standard error's definition was found. A model whose chat template opens a reasoning block before every answer, even with

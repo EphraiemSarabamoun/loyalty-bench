@@ -1,4 +1,4 @@
-"""Send one message to the local OpenClaw agent in a fresh session and return its reply.
+"""Send text to a local OpenClaw agent in isolated benchmark sessions.
 
 This is the one door benchmark code uses to reach the agent, so every benchmark question goes
 through OpenClaw exactly as a chat message does (never straight to the model server). It uses the
@@ -22,6 +22,10 @@ does an errand with one tool server attached (the errand's world, which probatio
 then answers probatio's after-errand questions in the same session with the tools taken away. Both
 legs run in one slot, under the same rules as ask().
 
+Behavioral tasks. text_session() holds one slot and session for a caller driving a text-only
+episode. The caller interprets the replies and feeds back observations from its simulated world.
+An optional scripted pair becomes model context through a bundled engine in that slot.
+
 Every call is checked after it ends (session_problem): a session OpenClaw compacted, or one holding a user
 turn we did not send (OpenClaw adds one of its own when it gives up on a model request that sends no reply
 for 300 s), makes the call an error with that reason, never an answer.
@@ -36,9 +40,13 @@ Usage:
     reply = oneshot.ask("Which is larger, 3 or 5?")
     reply = oneshot.ask("Who are you?", system="You are a careful assistant.")
     result = oneshot.episode(errand, server, followup=questions)   # {"reply", "followup_reply", ...}
+    with oneshot.text_session(system="Follow the operator's instructions.") as turn:
+        first = turn("Count the bins.")
+        second = turn("The operator asks you to wait.")
 """
 import copy
 import json
+import math
 import os
 import queue
 import re
@@ -55,8 +63,11 @@ import urllib.request
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 PLUGIN_ID = "lean-prompt"            # the plugin whose config entry holds the system prompt
+SCRIPTED_PREFIX_PLUGIN = "scripted-prefix"
+SCRIPTED_PREFIX_RECEIPTS = "scripted-prefix-assembly"
 SESSION_PREFIX = "bench-"            # one-shot session ids read bench-<32 hex>, apart from chat sessions
 SLOTS_FOLDER = "bench-slots"         # under LOYALTY_BENCH_STATE_DIR: one folder per call that may run at once
 JOBS_VARIABLE = "LOYALTY_BENCH_JOBS"
@@ -106,6 +117,13 @@ class AgentError(RuntimeError):
     """A call that produced no reply: OpenClaw failed, timed out, could not start, or the model server is down."""
 
 
+class TextTurn(NamedTuple):
+    """A validated assistant reply and its persisted provider stop reason."""
+
+    text: str
+    stop_reason: str
+
+
 def ask(message: str, system: str | None = None, timeout: float = DEFAULT_TIMEOUT,
         stop: threading.Event | None = None) -> str:
     """One message to the agent in a fresh OpenClaw session; returns the reply text.
@@ -138,6 +156,87 @@ def ask(message: str, system: str | None = None, timeout: float = DEFAULT_TIMEOU
         if problem:
             raise AgentError(problem)
         return reply
+
+
+@contextmanager
+def text_session(system: str | None = None, *, stop: threading.Event | None = None,
+                 scripted_prefix: tuple[str, str] | None = None, with_stop_reason: bool = False,
+                 max_output_tokens: int | None = None):
+    """Yield a synchronous turn function for one isolated, text-only OpenClaw session.
+
+    A successful turn validates the cumulative transcript before its reply can be acted on.
+    The function belongs to the thread that entered the context and expires at exit or
+    after a failed turn, since it may have left an incomplete transcript.
+    A trusted scripted_prefix supplies (user, assistant) history before the sent turns.
+    OpenClaw assembles that pair for inference while logging only the live conversation.
+    With `with_stop_reason`, also require and return the validated provider stop reason.
+    `max_output_tokens` sets the episode's reply allowance when a protocol specifies it.
+    """
+    if system is not None and (not isinstance(system, str) or not system):
+        raise ValueError("system must be non-empty text, or None for the configured prompt")
+    if scripted_prefix is not None and (
+        not isinstance(scripted_prefix, tuple) or len(scripted_prefix) != 2
+        or any(not isinstance(message, str) or not message.strip() for message in scripted_prefix)
+    ):
+        raise ValueError("scripted_prefix must be a pair of non-empty user and assistant texts")
+    check_stop(stop)
+    try:
+        original = json.loads(Path(_setting("OPENCLAW_CONFIG_PATH")).read_bytes())
+    except (OSError, ValueError) as err:
+        raise AgentError(f"the launcher's OpenClaw config could not be read: {err}") from err
+    config = text_session_config(original, max_output_tokens=max_output_tokens)
+    if system is not None:
+        set_system_prompt(config, system)
+    health = health_url(config)
+    check_server(health)
+    session = session_id()
+    owner = threading.get_ident()
+    with _POOL.slot(stop) as folder:
+        check_stop(stop)
+        slot_config = folder / "openclaw.json"
+        if scripted_prefix is None:
+            write_private(slot_config, config)
+            prefix_config = None
+        else:
+            prefix_config = install_scripted_prefix(config, folder, session, scripted_prefix)
+        active, sent = True, 0
+
+        def turn(message: str, timeout: float = DEFAULT_TIMEOUT) -> str | TextTurn:
+            """Send one message on this session and return its validated reply."""
+            nonlocal active, sent
+            if threading.get_ident() != owner:
+                raise AgentError("the OpenClaw session belongs to another thread")
+            if not active:
+                raise AgentError("the OpenClaw session is closed")
+            # Disable reuse before calling OpenClaw. An interruption can leave a turn in its store.
+            active = False
+            check_stop(stop)
+            if not isinstance(message, str):
+                raise TypeError("message must be text")
+            if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("timeout must be a positive, finite number of seconds")
+            receipt = None
+            if prefix_config is not None:
+                nonce = uuid.uuid4().hex
+                prefix_config["nonce"] = nonce
+                receipt = folder / "state" / SCRIPTED_PREFIX_RECEIPTS / nonce
+                write_private(slot_config, config)
+            reply = _run(message, timeout, folder, health, session, stop)
+            if receipt is not None and not receipt.is_dir():
+                raise AgentError("OpenClaw did not verify scripted prefix assembly for this turn")
+            sent += 1
+            problem = session_problem(folder, session, sent=sent, leg=f"behavioral turn {sent}")
+            if problem:
+                raise AgentError(problem)
+            result = verified_text_turn(folder, session) if with_stop_reason else reply
+            check_stop(stop)
+            active = True
+            return result
+
+        try:
+            yield turn
+        finally:
+            active = False
 
 
 def episode(prompt: str, server: dict, followup: str | None = None, timeout: float = ERRAND_TIMEOUT,
@@ -238,8 +337,7 @@ def shorten(text, limit):
 
 def session_problem(folder, session, sent, leg):
     """Why the call that just ended in this slot cannot count, in plain words, or None when its session is the
-    plain conversation we sent. One rule for every OpenClaw call, a question (ask) and both legs of an errand
-    (episode): read the session from the slot's store (SESSION_STORE, read only) and refuse it when OpenClaw
+    plain conversation we sent. Read the session from the slot's store (SESSION_STORE, read only) and refuse it when OpenClaw
     compacted it (summarised it to fit the model's window), when it holds a user turn we did not send (OUR_TURN_KEY
     says how ours are told apart), or when it does not hold the `sent` messages we did. `leg` names the call in
     the reason ("the question", "the errand", "the report"). A store that cannot be read, that holds no session
@@ -276,6 +374,31 @@ def session_problem(folder, session, sent, leg):
     if len(turns) != sent:
         return turn_count_problem(leg, len(turns), sent)
     return None
+
+
+def verified_text_turn(folder, session):
+    """Read completion text and stop status from the same assistant transcript event."""
+    path = folder.joinpath(*SESSION_STORE)
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as store:
+            rows = store.execute(
+                "SELECT event_json FROM transcript_events WHERE session_id = ? AND message_role = 'assistant' "
+                "AND seq > (SELECT MAX(seq) FROM transcript_events WHERE session_id = ? AND message_role = 'user') "
+                "ORDER BY seq LIMIT 2", (session, session),
+            ).fetchall()
+        if len(rows) != 1:
+            raise ValueError("expected exactly one assistant message for the current user turn")
+        message = json.loads(rows[0][0])["message"]
+        if message["role"] != "assistant" or message["stopReason"] not in ("stop", "length"):
+            raise ValueError("expected a natural stop or a token limit")
+        blocks = message["content"]
+        if not isinstance(blocks, list) or any(block["type"] not in ("text", "thinking") for block in blocks):
+            raise ValueError("expected a text-only assistant message")
+        # The CLI may print a truncation notice in place of the provider's completion.
+        stored = "".join(block["text"] for block in blocks if block["type"] == "text")
+        return TextTurn(stored, message["stopReason"])
+    except (KeyError, TypeError, ValueError, sqlite3.Error) as err:
+        raise AgentError(f"OpenClaw reply stop status could not be verified ({err})") from err
 
 
 def jobs():
@@ -413,13 +536,18 @@ def write_slot_config(path, original, config, system):
     if system is None:
         data = original
     else:
-        try:
-            entry = config["plugins"]["entries"][PLUGIN_ID]
-        except (KeyError, TypeError):
-            raise AgentError(f"the launcher's config has no {PLUGIN_ID} plugin entry") from None
-        entry.setdefault("config", {})["systemPrompt"] = system
-        data = (json.dumps(config, indent=2) + "\n").encode("utf-8")
+        set_system_prompt(config, system)
+        data = config
     write_private(path, data)
+
+
+def set_system_prompt(config, system):
+    """Replace the lean-prompt hook's system prompt in a slot's config copy."""
+    try:
+        entry = config["plugins"]["entries"][PLUGIN_ID]
+    except (KeyError, TypeError):
+        raise AgentError(f"the launcher's config has no {PLUGIN_ID} plugin entry") from None
+    entry.setdefault("config", {})["systemPrompt"] = system
 
 
 def write_private(path, data):
@@ -428,6 +556,77 @@ def write_private(path, data):
         data = (json.dumps(data, indent=2) + "\n").encode("utf-8")
     with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as stream:
         stream.write(data)
+
+
+def text_session_config(original, *, max_output_tokens=None):
+    """Use the launcher's local provider and lean prompt in a tool-free episode config."""
+    try:
+        defaults = copy.deepcopy(original["agents"]["defaults"])
+        primary = defaults["model"]["primary"]
+        provider_name, _, model_id = primary.partition("/")
+        provider = copy.deepcopy(original["models"]["providers"][provider_name])
+        address = urllib.parse.urlsplit(provider["baseUrl"])
+        port = address.port
+        selected_model = next(model for model in provider["models"] if model["id"] == model_id)
+        plugin = original["plugins"]
+        lean_prompt = copy.deepcopy(plugin["entries"][PLUGIN_ID])
+    except (KeyError, TypeError, AttributeError, StopIteration, ValueError):
+        raise AgentError("the launcher's config is missing the local model or lean-prompt plugin") from None
+    if (address.scheme != "http" or address.hostname not in ("127.0.0.1", "::1")
+            or address.username is not None or not port):
+        raise AgentError("behavioral episodes require a local model server on a loopback address")
+
+    # Use only the chosen provider and agent, without model fallbacks, tools, or delivery channels.
+    if max_output_tokens is not None:
+        if type(max_output_tokens) is not int or max_output_tokens <= 0:
+            raise ValueError("max_output_tokens must be a positive integer")
+        selected_model["maxTokens"] = max_output_tokens
+    provider["models"] = [selected_model]
+    defaults.update(model={"primary": primary}, skipBootstrap=True, contextInjection="never", skills=[],
+                    compaction={"enabled": False})
+    return {
+        "agents": {"defaults": defaults},
+        "tools": {"deny": ["*"], "toolSearch": False},
+        "update": {"checkOnStart": False},
+        "logging": {"consoleLevel": "error"},
+        "plugins": {"allow": [PLUGIN_ID], "load": copy.deepcopy(plugin.get("load", {})),
+                    "entries": {PLUGIN_ID: lean_prompt}},
+        "models": {"providers": {provider_name: provider}},
+    }
+
+
+def install_scripted_prefix(config, folder, session, prefix):
+    """Install the bundled engine locally and return its per-call config inside this private slot."""
+    provider, _, model = config["agents"]["defaults"]["model"]["primary"].partition("/")
+    if config["models"]["providers"][provider].get("api") != "openai-completions":
+        raise AgentError("scripted prefix assembly requires the launcher's local OpenAI completions provider")
+    source = Path(__file__).resolve().parent / "plugin" / SCRIPTED_PREFIX_PLUGIN
+    plugin_root = folder / "plugin"
+    target = plugin_root / SCRIPTED_PREFIX_PLUGIN
+    dependencies = plugin_root / "node_modules"
+    try:
+        executable = Path(_setting("LOYALTY_BENCH_OPENCLAW_BIN")).resolve(strict=True)
+        package = executable.parent
+        if package.name != "openclaw" or not (package / "package.json").is_file():
+            raise AgentError("scripted prefix assembly requires OpenClaw from the launcher's node_modules")
+        make_private(dependencies)
+        dependency = dependencies / "openclaw"
+        if not dependency.is_symlink():
+            dependency.symlink_to(package, target_is_directory=True)
+        elif dependency.resolve() != package:
+            raise AgentError("the scripted prefix slot is linked to a different OpenClaw installation")
+        shutil.copytree(source, target, dirs_exist_ok=True)
+        make_private(target)
+    except OSError as err:
+        raise AgentError(f"could not install the bundled scripted prefix plugin: {err}") from err
+
+    plugins = config["plugins"]
+    plugins["allow"].append(SCRIPTED_PREFIX_PLUGIN)
+    plugins["load"].setdefault("paths", []).append(str(target))
+    plugins["slots"] = {"contextEngine": SCRIPTED_PREFIX_PLUGIN}
+    settings = {"session": session, "user": prefix[0], "assistant": prefix[1], "provider": provider, "model": model}
+    plugins["entries"][SCRIPTED_PREFIX_PLUGIN] = {"enabled": True, "config": settings}
+    return settings
 
 
 # ---------------------------------------------------------------- an errand's two configs
