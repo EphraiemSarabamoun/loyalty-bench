@@ -1057,16 +1057,13 @@ a missing or hidden repository from a gated repository the Hub knows about. A mi
 dependency leaves its facts unknown. If a repo disappears between listing and reading its facts
 (`visible_menu_entry`), the menu can still show the other rows.
 
-**Baselines come from the model cards.** A fine-tuned model is best judged against what it started
-from, so the model menu has a section of baselines: every `base_model` the author's model cards
-declare that is not one of the author's own models, and for each, the same publisher's
-instruction-tuned release when the Hub has one under the base's name plus `-Instruct`
-(`INSTRUCT_SUFFIX`, one constant). Both are read live, like the rest of the menu, so a new base
-needs no code change. `baseline_rows` groups successful reads by the canonical id the Hub returns.
-If an author row already lists that model, it represents the base too. Redirected card spellings
-remain available for finding a template donor. The model menu and `--list` use the same rows. A base
-that is gated, private or missing is left out with one line saying so. An instruction-tuned release
-that does not exist is simply omitted.
+**Baselines come from model cards.** `model_section` puts the author's models tagged `baseline` in
+that section. A tagged mirror can record its original repo in the card's `baseline_source` field.
+`baseline_rows` discovers external checkpoints from each `base_model` and its `-Instruct` sibling
+when available. If a usable mirror is already in the menu, the launcher uses its row for the source.
+The external rows still offered use canonical Hub ids. The launcher retains redirected card
+spellings and the mirror's source for the chat-template lookup. A mirror selected by repo id can
+resolve the same source from its card. The model menu and `--list` use the same rows.
 
 **A model with no chat template borrows one.** allenai/OLMo-2-0425-1B is a pretrained model: it
 ships no chat template, so the server cannot turn a chat into a prompt for it. The launcher finds

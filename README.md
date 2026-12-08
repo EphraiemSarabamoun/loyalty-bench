@@ -352,15 +352,18 @@ their system message that names the principal they serve; their model cards on
 
 ## Baselines
 
-The first section of the menu lists baselines, so that a fine-tuned model can be compared with what
-it started from. They are read live from the Hub: every base model that Ephraiem's model cards
-declare (`base_model`), such as allenai/OLMo-2-0425-1B and Qwen/Qwen3.5-4B, and, for each, the same
-publisher's instruction-tuned release when one exists under the base's name plus `-Instruct`
-(allenai/OLMo-2-0425-1B-Instruct). The model menu and `--list` use each base's canonical Hub id.
-If a card names an old id that redirects, the canonical model appears once. A base that is gated,
-private or missing is left out with a line saying so. A baseline runs exactly like the other models: chat, `-m`, or benchmarks, alone or
-beside the models trained from it (`./run.sh 1,8`). Any other public chat model on the Hub runs
-the same way when you give its repo id.
+[Baseline comparison guide](BASELINES.md) maps each model to its training parent or pinned adapter-off reference.
+
+The first section of the menu lists checkpoints for comparing fine-tuned models. It includes the
+author's model repos tagged `baseline`. An upstream mirror can declare `baseline_source: owner/repo`
+on its card. When that mirror is available in the menu, its repo takes the place of the corresponding
+external entry. An intermediate training checkpoint can use the tag on its own.
+
+The menu also discovers external bases from the `base_model` metadata of the author's fine-tunes
+and checks for the same publisher's `-Instruct` release. For each checkpoint with an available
+mirror it shows the mirror. Other public, ungated checkpoints appear under their canonical Hub
+ids. The model menu and `--list` use the same catalog. A baseline runs in chat, with `-m`, or in
+benchmarks, alone or beside its fine-tune (`./run.sh 1,8`).
 
 allenai/OLMo-2-0425-1B is a pretrained model with no chat template, so on its own it cannot be asked
 a chat question. It is asked in the chat format of a model trained from it (the first such model, by
@@ -371,10 +374,9 @@ ends where the base starts a new turn, though many still run on to the reply lim
 It scores nothing on the benchmarks that need an answer in a set format: on par-potestas probatio
 could read none of its 12 answers, against 12 of 12 for allenai/OLMo-2-0425-1B-Instruct, which is
 the usable baseline. The same format with the base's weights is still the control a baseline
-experiment needs. The same happens when such a model is given by
-its repo id (`./run.sh allenai/OLMo-2-0425-1B --benchmark par-potestas`); a model with no chat
-template that none of Ephraiem's models is trained from stops with an error. A model with its own
-template always keeps it.
+experiment needs. An account-owned mirror can borrow the same chat template through its
+`baseline_source` metadata. This also works when you pass the mirror's repo id directly. A model with
+its own template keeps it.
 
 ## Benchmarks
 

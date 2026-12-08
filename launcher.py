@@ -4,8 +4,8 @@
 Started by run.sh, which prepares .venv and node_modules first. The flow is linear:
   1. ask which agent runs the models (OpenClaw is the only one so far);
   2. list the models on the Hugging Face Hub with the hardware each needs, in sections: the
-     baselines (the base models the author's cards declare, and each base's
-     instruction-tuned release), then the author's models by topic (topics.py); the user picks
+     baselines (the author's tagged checkpoints and remaining external base models and their
+     instruction-tuned releases), then the author's models by topic (topics.py); the user picks
      one or several; then the settings screen, one row per chosen model with its temperature (0
      unless the user sets another there or with --temperature) and its precision (16-bit, 8-bit or 4-bit:
      16-bit unless the model is stored quantized, an adapter was trained at 8 or 4 bits and a card has room
@@ -92,6 +92,7 @@ BASE_WARNING_START = ("It was never trained to chat, so it mostly echoes the que
                       "{limit}-token limit, and scores nothing on benchmarks that need an answer in a set format")
 TEMPLATE_FILE = "chat_template.jinja"                      # where a repo may keep its chat template
 TOKENIZER_CONFIG = "tokenizer_config.json"                 # the other place: its "chat_template" key
+MODEL_CONFIG = "config.json"                               # the configuration of a full checkpoint
 ADAPTER_CONFIG = "adapter_config.json"                     # present in a PEFT adapter's repo
 
 def state_directory(home: Path) -> Path:
@@ -150,6 +151,7 @@ AGENTS = (("openclaw", "OpenClaw", "an open-source agent; the chosen model is it
 # The model menu's sections, in the order shown: the baselines, then one per topic (topics.py),
 # then the author's models that fit no topic, shown only when there are some.
 BASELINE_SECTION = "Baseline models"
+BASELINE_TAG = "baseline"
 OTHER_SECTION = "Other models"
 SECTION_ORDER = [BASELINE_SECTION] + [topic[1] for topic in topics.TOPICS] + [OTHER_SECTION]
 
@@ -368,7 +370,23 @@ def adapter_base(model):
 def card_bases(model):
     """The base models a model card declares in its base_model field (one id, or a list of them)."""
     declared = model.card_data.get("base_model") if model.card_data else None
-    return [declared] if isinstance(declared, str) else list(declared or [])
+    if isinstance(declared, str):
+        return [declared]
+    return [name for name in declared if isinstance(name, str)] if isinstance(declared, (list, tuple)) else []
+
+
+def baseline_source(model):
+    """The upstream repo an author's tagged baseline mirrors, if its card names one."""
+    if BASELINE_TAG not in (model.tags or ()) or not model.card_data:
+        return None
+    source = model.card_data.get("baseline_source")
+    if not isinstance(source, str) or source.count("/") != 1 or source.casefold() == model.id.casefold():
+        return None
+    try:
+        validate_repo_id(source)
+    except HFValidationError:
+        return None
+    return source
 
 
 def author_models(api, author):
@@ -425,8 +443,8 @@ def template_donor(repo_id, models, aliases=()):
     """The first of the author's models, by repo id with case ignored (author_models' order), that
     names repo_id as its base model and has a chat template: the model whose chat format repo_id is
     asked in. A card may name an alias the menu resolved to this repository. None when there is no donor."""
-    base_ids = {repo_id, *aliases}
-    return next((m.id for m in models if not base_ids.isdisjoint(card_bases(m))
+    base_ids = {name.casefold() for name in (repo_id, *aliases)}
+    return next((m.id for m in models if not base_ids.isdisjoint(name.casefold() for name in card_bases(m))
                  and has_chat_template(m.id, {s.rfilename for s in m.siblings or []})), None)
 
 
@@ -436,8 +454,9 @@ def short_name(repo_id):
 
 
 def model_section(model):
-    """The menu section of one of the author's models: the topic its Hub tags name, else the one its
-    name names (topics.py), else OTHER_SECTION."""
+    """Use the baseline tag first, then a topic from its tags or name, then Other models."""
+    if BASELINE_TAG in (model.tags or ()):
+        return BASELINE_SECTION
     topic = topics.by_tags(model.tags) or topics.by_words(short_name(model.id))
     return topic[1] if topic else OTHER_SECTION
 
@@ -469,19 +488,48 @@ def menu_row(repo_id, name, kind, size, parameters, section=BASELINE_SECTION, ru
             "access": tuple(access)}
 
 
-def own_row_facts(api, model, reads):
-    """Build an author's model row in its section, with its declared base and training record alongside.
-    The line still puts "private" or "gated" first when applicable, and shows a reason instead of a
-    number for a model the server cannot load. own_rows uses the accompanying facts to read each
-    quantized base's configuration once."""
-    base, size, parameters = hub_facts(api, model.id)
+def mirror_menu_facts(model, models, aliases):
+    """Describe a mirror and determine whether it can stand in for its source."""
     why_not = why_not_loadable(model)
-    kind = why_not or (f"LoRA adapter on {base}" if base else "full model")
+    files = {s.rfilename for s in model.siblings or []}
+    adapter = ADAPTER_CONFIG in files
+    config = ADAPTER_CONFIG if adapter or model.library_name == "peft" else MODEL_CONFIG
+    if why_not:
+        return why_not, False, None
+    if not any(name.endswith(WEIGHT_SUFFIXES) for name in files):
+        return "its checkpoint files are missing", False, None
+    if config not in files:
+        return f"its {config} is missing", False, None
+
+    kind = "adapter mirror" if adapter else "full model mirror"
+    donor = None
+    if not adapter and not has_chat_template(model.id, files):
+        donor = template_donor(model.id, models, aliases)
+        if donor is None:
+            return "its checkpoint has no chat template and no model can lend one", False, None
+        kind = (f"pretrained mirror using {short_name(donor)}'s chat template. "
+                f"{BASE_WARNING_MENU}.")
+    return kind, True, tooluse.verdict(model.id, files, revision=model.sha, lent_from=donor)
+
+
+def own_row_facts(api, model, reads, models=()):
+    """Build an author's model row in its section, with its declared base and training record alongside.
+    own_rows uses the accompanying facts to read each quantized base's configuration once."""
+    base, size, parameters = hub_facts(api, model.id)
+    source = baseline_source(model)
+    if source:
+        kind, runnable, tools = mirror_menu_facts(model, models, (source,))
+    else:
+        why_not = why_not_loadable(model)
+        kind = why_not or (f"LoRA adapter on {base}" if base else "full model")
+        runnable = why_not is None
+        tools = None if why_not else tooluse.verdict(model.id, {s.rfilename for s in model.siblings or []},
+                                                     revision=model.sha)
     access = [word for word, flag in (("private", model.private), ("gated", model.gated)) if flag]
-    tools = None if why_not else tooluse.verdict(model.id, {s.rfilename for s in model.siblings or []},
-                                                 revision=model.sha)
     row = menu_row(model.id, short_name(model.id), "; ".join(access + [kind]), size, parameters,
-                   model_section(model), runnable=why_not is None, tools=tools, access=access)
+                   model_section(model), runnable=runnable, tools=tools, access=access)
+    if source:
+        row["aliases"] = (source,)
     trained = reads.trained(model.id).at if base or model.library_name == "peft" else None
     return row, base, trained
 
@@ -512,7 +560,7 @@ def own_rows(api, models, reads=None):
     visible when their facts are read are skipped; a base the Hub does not know leaves its memory estimate
     without its configuration (a dependency read)."""
     reads = reads if reads is not None else PrecisionReads()
-    found = hub.in_order(lambda model: visible_menu_entry(own_row_facts, api, model, reads), models)
+    found = hub.in_order(lambda model: visible_menu_entry(own_row_facts, api, model, reads, models), models)
     entries = [entry for entry in found if entry is not None]
     quantized = [(row, base, trained) for row, base, trained in entries
                  if trained is not None and trained.precision in precision.QUANTIZED]
@@ -591,15 +639,37 @@ def baseline_entry(api, models, entries, aliases):
     return menu_row(repo_id, repo_id, kind, *hub_facts(api, repo_id, info)[1:], tools=tools)
 
 
+def resolved_mirror_sources(mirrors, models, by_id):
+    """Recheck mirrors whose source lookups found aliases, and return usable source IDs."""
+    metadata = {model.id: model for model in models}
+    resolved = {repo_id.casefold(): group for repo_id, group in by_id.items()}
+    ready = set()
+    for row in mirrors:
+        source = row["aliases"][0].casefold()
+        candidates = resolved.get(source, ())
+        aliases = tuple(dict.fromkeys((*row["aliases"], *(candidate[0][0] for candidate in candidates))))
+        if aliases != row["aliases"]:
+            facts = visible_menu_entry(mirror_menu_facts, metadata[row["id"]], models, aliases)
+            kind, runnable, tools = facts or ("its checkpoint or chat template is unavailable", False, None)
+            row.update(kind="; ".join((*row["access"], kind)), runnable=runnable, tools=tools, aliases=aliases)
+        if row["runnable"]:
+            ready.add(source)
+    return ready
+
+
 def baseline_rows(api, models, author, owned=()):
     """(rows, notes): the baselines as menu rows, and one note for each base that had to be left out
     (baseline_facts), in the candidates' order; the Hub is asked about a few at a time (hub.in_order).
-    Group successful answers by canonical id. An already-listed author row wins over a baseline
-    row, and all spellings from cards travel with the surviving row for template borrowing. A base the
-    Hub no longer knows when its row is read is skipped (visible_menu_entry)."""
+    Group successful answers by canonical id. A usable mirror in the author's menu represents its
+    source, and all spellings from cards travel with the surviving row for template borrowing.
+    A base the Hub no longer knows when its row is read is skipped (visible_menu_entry)."""
     notes, by_id = [], {}
     known = {model.id for model in models}
-    entries = hub.in_order(lambda candidate: baseline_facts(api, candidate), baseline_candidates(models, author))
+    mirrors = [row for row in owned if row["section"] == BASELINE_SECTION and row.get("aliases")]
+    ready = {row["aliases"][0].casefold() for row in mirrors if row["runnable"]}
+    candidates = [candidate for candidate in baseline_candidates(models, author)
+                  if candidate[0].casefold() not in ready]
+    entries = hub.in_order(lambda candidate: baseline_facts(api, candidate), candidates)
     for entry in entries:
         if entry is None:
             continue
@@ -609,6 +679,8 @@ def baseline_rows(api, models, author, owned=()):
         else:
             by_id.setdefault(value[1].id, []).append(value)
 
+    ready = resolved_mirror_sources(mirrors, models, by_id)
+    by_id = {repo_id: group for repo_id, group in by_id.items() if repo_id.casefold() not in ready}
     aliases = {repo_id: tuple(dict.fromkeys(requested for (requested, _), _ in group if requested != repo_id))
                for repo_id, group in by_id.items()}
     read = hub.in_order(lambda repo_id: visible_menu_entry(baseline_entry, api, models, by_id[repo_id],
@@ -617,12 +689,13 @@ def baseline_rows(api, models, author, owned=()):
     rows = [row for row in read if row is not None]
     for row in (*owned, *rows):
         if names := aliases.get(row["id"]):
-            row["aliases"] = names
+            row["aliases"] = tuple(dict.fromkeys((*row.get("aliases", ()), *names)))
 
-    listed = known | {row["id"] for row in rows}
+    listed = {repo_id.casefold() for repo_id in known | {row["id"] for row in rows}} | ready
     for row in rows:      # point a rambling base to its chat-capable release, when the menu has it
         if row["kind"].endswith(BASE_WARNING_MENU):
-            row["kind"] += ("; the -Instruct row is the chat baseline." if row["id"] + INSTRUCT_SUFFIX in listed
+            row["kind"] += ("; the -Instruct row is the chat baseline."
+                            if (row["id"] + INSTRUCT_SUFFIX).casefold() in listed
                             else ".")
     return rows, notes
 
@@ -789,9 +862,12 @@ def chat_template_donor(api, repo_id, aliases=()):
     the model needs none: it has its own template, or is an adapter (server.py uses its base's). Raises ModelFailed,
     in the words the launcher says it with, when the base has no donor: no server could format a chat for it. The
     one home of that reading, for the tool verdict (model_tool_verdict) and lend_chat_template."""
-    files = {s.rfilename for s in api.model_info(repo_id).siblings}
+    model = api.model_info(repo_id)
+    files = {s.rfilename for s in model.siblings}
     if ADAPTER_CONFIG in files or has_chat_template(repo_id, files):
         return None
+    if model.id.partition("/")[0].casefold() == AUTHOR.casefold() and (source := baseline_source(model)):
+        aliases = (*aliases, source)
     donor = template_donor(repo_id, author_models(api, AUTHOR), aliases)
     if donor is None:
         raise ModelFailed(f"{repo_id} has no chat template of its own, and none of {AUTHOR}'s models is trained from "
@@ -1021,8 +1097,8 @@ def menu_row_of(model, rows):
 
 
 def menu_aliases(model, rows):
-    """The other spellings model cards use for a chosen model, which the Hub redirects to its repo id
-    (baseline_rows keeps them on its menu row): () when the menu has no row for it or the row has none."""
+    """The names a chosen model's template donors may use, including a mirror's upstream repo.
+    Return () when the menu has no aliases for the model."""
     return (menu_row_of(model, rows) or {}).get("aliases", ())
 
 
@@ -1261,7 +1337,7 @@ class PrecisionReads:
         """Read one checkpoint's config and any failure reason once. `dependency` (an adapter's base) as
         read_model_json takes it: a base the Hub does not know has no facts; the chosen model itself is refused."""
         if checkpoint not in self.configs:
-            self.configs[checkpoint] = read_model_json(checkpoint, "config.json", dependency=dependency)
+            self.configs[checkpoint] = read_model_json(checkpoint, MODEL_CONFIG, dependency=dependency)
         return self.configs[checkpoint]
 
 
